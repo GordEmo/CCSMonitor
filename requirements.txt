@@ -1,11 +1,11 @@
-matplotlib
-numpy
-aiohttp
-lightgbm
-scikit-learn
-openpyxl
-shap
-joblib
-pystray
-pillow
+matplotlib==3.10.9
+numpy==2.2.6
+aiohttp==3.14.5
+lightgbm==4.7.0
+scikit-learn==1.7.2
+openpyxl==3.1.5
+shap==0.49.1
+joblib==1.6.0
+pystray==0.19.5
+pillow==12.3.0
 win10toast ; sys_platform == "win32"

@@ -17,7 +17,7 @@ from config import (
     HISTORY_START_MS, HISTORY_PAGE_SLEEP_SEC,
     HISTORY_MAX_PAGES_PER_CYCLE,
     PROXY_DEFAULT_MODE,
-    ML_HORIZONS, ML_DEFAULT_HORIZON,
+    ML_HORIZONS, ML_DEFAULT_HORIZON, ML_FLAT_THRESHOLD,
     CONSENSUS_MIN_CONFIDENCE, CONSENSUS_TIMEFRAMES,
     CONSENSUS_WEIGHTS, SHAP_BACKGROUND_SIZE, SHAP_MAX_ROWS,
 )
@@ -32,8 +32,10 @@ from features import compute_features
 
 
 class DataEngine:
-    def __init__(self, db):
+    def __init__(self, db, demo=False, offline=False):
         self.db = db
+        self.demo = demo
+        self.offline = offline or demo
         self._loop = None
         self._thread = None
         self._session = None
@@ -66,14 +68,25 @@ class DataEngine:
         asyncio.set_event_loop(self._loop)
         self._loop.run_until_complete(self._bootstrap())
         self._ready.set()
-        self._loop.run_forever()
+        try:
+            self._loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+            self._loop.run_until_complete(self._loop.shutdown_default_executor())
+            self._loop.close()
 
     async def _bootstrap(self):
-        self._session = aiohttp.ClientSession()
-        self._resolver_task = asyncio.create_task(self._resolver_loop())
+        if not self.offline:
+            self._session = aiohttp.ClientSession(trust_env=True)
+        if not self.demo:
+            self._resolver_task = asyncio.create_task(self._resolver_loop())
 
     def stop(self):
-        if self._loop is None:
+        if self._loop is None or self._loop.is_closed():
             return
 
         async def _shutdown():
@@ -93,6 +106,7 @@ class DataEngine:
         except Exception:
             pass
         self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join()
 
     def subscribe(self, callback):
         self._subscribers.append(callback)
@@ -105,10 +119,12 @@ class DataEngine:
         if not years_str or years_str == "Full":
             return None
         try:
-            n = int(years_str.rstrip("y"))
-        except ValueError:
+            unit = years_str[-1]
+            n = int(years_str[:-1])
+            days = {"d": 1, "y": 365}[unit]
+        except (ValueError, KeyError):
             return None
-        return n * 365 * 24 * 3600 * 1000
+        return n * days * 24 * 3600 * 1000
 
     def _emit(self, event, **kwargs):
         for cb in list(self._subscribers):
@@ -187,7 +203,12 @@ class DataEngine:
         last_ts = await asyncio.to_thread(
             self.db.last_timestamp, symbol, timeframe)
 
-        if last_ts is None:
+        if self.offline:
+            rows = []
+            if self.demo and last_ts is None:
+                from demo import demo_candles
+                rows = demo_candles(symbol, timeframe)
+        elif last_ts is None:
             rows = await self._initial_load(symbol, timeframe)
         else:
             run_id = await asyncio.to_thread(
@@ -204,6 +225,8 @@ class DataEngine:
             await asyncio.to_thread(
                 self.db.finish_parse_run, run_id,
                 1, len(rows), 0, status, error)
+            if error:
+                raise RuntimeError(error)
 
         inserted = 0
         if rows:
@@ -227,7 +250,7 @@ class DataEngine:
                    instances_added=instances_added,
                    candles=candles)
 
-        if inserted > 0 and self._auto_ml_enabled:
+        if inserted > 0 and self._auto_ml_enabled and not self.offline:
             asyncio.create_task(self._maybe_auto_predict(symbol, timeframe))
             asyncio.create_task(self._maybe_auto_train(symbol, timeframe))
 
@@ -285,6 +308,8 @@ class DataEngine:
         self._emit("history_finished",
                    symbol=symbol, timeframe=timeframe,
                    total=len(rows), status=status)
+        if error:
+            raise RuntimeError(error)
         return rows
 
     def _update_features(self, symbol, timeframe):
@@ -324,12 +349,25 @@ class DataEngine:
 
         return self.db.insert_features(out)
 
-    def request_sync(self, symbol, timeframe):
+    def _submit(self, coroutine, action):
+        async def run():
+            try:
+                return await coroutine
+            except Exception as exc:
+                self._emit("sync_error", error=f"{action}: {exc}")
+                raise
+            finally:
+                self._emit("operation_finished", action=action)
         return asyncio.run_coroutine_threadsafe(
-            self.sync_once(symbol, timeframe), self._loop)
+            run(), self._loop)
+
+    def request_sync(self, symbol, timeframe):
+        return self._submit(self.sync_once(symbol, timeframe), "load")
 
     async def start_auto_sync(self, symbol, timeframe, interval_sec):
         await self.stop_auto_sync()
+        if self.offline:
+            return
         self._sync_task = asyncio.create_task(
             self._auto_sync_loop(symbol, timeframe, interval_sec))
 
@@ -535,12 +573,10 @@ class DataEngine:
         return self._auto_ml_enabled
 
     def request_train(self, symbol, timeframe):
-        return asyncio.run_coroutine_threadsafe(
-            self.train_async(symbol, timeframe, manual=True), self._loop)
+        return self._submit(self.train_async(symbol, timeframe, manual=True), "train")
 
     def request_predict(self, symbol, timeframe):
-        return asyncio.run_coroutine_threadsafe(
-            self.predict_async(symbol, timeframe, auto=False), self._loop)
+        return self._submit(self.predict_async(symbol, timeframe, auto=False), "predict")
 
     def _load_feature_raw(self, symbol, timeframe):
         rows = self.db.get_candles_with_ids(symbol, timeframe)
@@ -779,8 +815,7 @@ class DataEngine:
             self._update_genomes, symbol, timeframe)
 
     def request_rebuild_genomes(self, symbol, timeframe):
-        return asyncio.run_coroutine_threadsafe(
-            self._rebuild_genomes_async(symbol, timeframe), self._loop)
+        return self._submit(self._rebuild_genomes_async(symbol, timeframe), "genomes")
 
     def set_proxy(self, mode, host="", port="", user="", password=""):
         self._proxy_mode = mode
@@ -811,8 +846,10 @@ class DataEngine:
         }
 
     async def _recreate_session(self):
+        if self.offline:
+            return
         old = self._session
-        self._session = aiohttp.ClientSession()
+        self._session = aiohttp.ClientSession(trust_env=True)
         if old is not None:
             try:
                 await old.close()
@@ -829,6 +866,8 @@ class DataEngine:
             self._ping_async(), self._loop)
 
     async def _fill_gaps_async(self, symbol, timeframe):
+        if self.offline:
+            raise ValueError("Gap downloads require live mode")
         from ml import _timeframe_to_ms
         gaps = await asyncio.to_thread(
             self.db.find_gaps, symbol, timeframe, 500)
@@ -886,11 +925,11 @@ class DataEngine:
             if candles is None or X is None:
                 raise ValueError("No data to train on")
 
-            records = []
-            for _label, seconds in ML_HORIZONS:
-                self._emit("auto_train_started",
-                           symbol=symbol, timeframe=timeframe,
-                           new_candles=0)
+            records, completed, failures = [], [], []
+            for index, (label, seconds) in enumerate(ML_HORIZONS, 1):
+                self._emit("train_all_progress",
+                           symbol=symbol, timeframe=timeframe, horizon=label,
+                           current=index, total=len(ML_HORIZONS))
                 try:
                     rec = await asyncio.to_thread(
                         train_model, symbol, timeframe,
@@ -901,24 +940,27 @@ class DataEngine:
                     rec["manual"] = True
                     self._emit("model_trained", **rec)
                     records.append(rec)
+                    completed.append(label)
                 except Exception as e:
+                    failures.append({"horizon": label, "error": str(e)})
                     self._emit("sync_error",
                                error=f"train h={seconds}: {e}")
 
-            max_ts = await asyncio.to_thread(
-                self.db.last_timestamp, symbol, timeframe) or 0
-            await asyncio.to_thread(
-                self.db.set_state,
-                f"last_trained_candle_ts:{symbol}:{timeframe}",
-                int(max_ts))
+            if records:
+                max_ts = await asyncio.to_thread(
+                    self.db.last_timestamp, symbol, timeframe) or 0
+                await asyncio.to_thread(
+                    self.db.set_state,
+                    f"last_trained_candle_ts:{symbol}:{timeframe}",
+                    int(max_ts))
+            self._emit("train_all_finished", symbol=symbol, timeframe=timeframe,
+                       completed=completed, failures=failures, total=len(ML_HORIZONS))
             return records
         finally:
             self._train_running = False
 
     def request_train_all_horizons(self, symbol, timeframe):
-        return asyncio.run_coroutine_threadsafe(
-            self.train_all_horizons_async(symbol, timeframe),
-            self._loop)
+        return self._submit(self.train_all_horizons_async(symbol, timeframe), "train_all")
 
     async def predict_all_horizons_async(self, symbol, timeframe):
         from ml import load_boosters, predict_latest
@@ -991,9 +1033,7 @@ class DataEngine:
             self._predict_running = False
 
     def request_predict_all_horizons(self, symbol, timeframe):
-        return asyncio.run_coroutine_threadsafe(
-            self.predict_all_horizons_async(symbol, timeframe),
-            self._loop)
+        return self._submit(self.predict_all_horizons_async(symbol, timeframe), "predict")
 
     # ---------- feature importance / shap ----------
 

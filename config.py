@@ -1,7 +1,12 @@
 # config.py
+import os
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("CCSMONITOR_DATA_DIR", PROJECT_DIR)).expanduser().resolve()
 
 # Database and exchange
-DB_PATH = "ccsmonitor.db"
+DB_PATH = str(DATA_DIR / "ccsmonitor.db")
 BINANCE_BASE = "https://api.binance.com"
 
 # Default asset and timeframe
@@ -40,7 +45,8 @@ ML_HORIZON_SECONDS = 3600        # prediction horizon (MVP = 1h)
 ML_FLAT_THRESHOLD = 0.003        # ±0.3% — boundary between UP/DOWN and FLAT
 ML_MIN_TRAIN_SAMPLES = 500       # do not train if fewer clean samples
 ML_N_SPLITS = 5                  # walk-forward folds
-ML_MODELS_DIR = "models"         # where to store trained boosters
+ML_MODELS_DIR = str(DATA_DIR / "models")
+ML_N_JOBS = max(1, min(4, os.cpu_count() or 1))
 
 # --- auto ML ---
 AUTO_ML_DEFAULT_ENABLED = True
@@ -72,8 +78,8 @@ GENOME_NAMES_C = ["core", "wave", "flame", "echo", "pulse", "spark",
 GENOME_INSTANCES_PREVIEW_LIMIT = 200  # how many instances to show in the tree
 
 # --- history ---
-HISTORY_OPTIONS = ["1y", "2y", "3y", "5y", "Full"]
-HISTORY_DEFAULT = "2y"
+HISTORY_OPTIONS = ["7d", "30d", "1y", "2y", "3y", "5y", "Full"]
+HISTORY_DEFAULT = "7d"
 HISTORY_START_MS = 1502928000000   # 2017-08-17, Binance BTCUSDT launch
 HISTORY_PAGE_SLEEP_SEC = 0.15      # sleep between kline pages
 HISTORY_MAX_PAGES_PER_CYCLE = 100  # don't block the loop for too long in one go
@@ -83,7 +89,7 @@ SIMULATION_DEFAULT_CAPITAL = 1000.0
 SIMULATION_FEE_PCT = 0.001
 
 # --- export ---
-EXPORT_DEFAULT_DIR = "exports"
+EXPORT_DEFAULT_DIR = str(DATA_DIR / "exports")
 EXPORT_FORMATS = ["csv", "xlsx", "json"]
 
 # --- network ---

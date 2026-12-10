@@ -52,6 +52,16 @@ class AsyncBinanceClient:
                         continue
 
                     body = await r.read()
+                    if 400 <= r.status < 500 and r.status not in (408, 425):
+                        if r.status == 451:
+                            error = ("Binance HTTP 451: market-data access is restricted "
+                                     "for this connection. No live data was downloaded.")
+                        else:
+                            error = f"Binance HTTP {r.status}: market-data request rejected."
+                        if self.stats:
+                            self.stats.record_error(error)
+                        # Retrying an explicitly rejected request cannot repair access.
+                        raise RuntimeError(error)
                     r.raise_for_status()
                     latency_ms = (time.monotonic() - t0) * 1000.0
                     if self.stats:
@@ -90,11 +100,12 @@ class AsyncBinanceClient:
 
         url = f"{self.base}/api/v3/klines"
         raw = await self._request(session, url, params)
+        now_ms = int(time.time() * 1000)
 
         return [
             (int(k[0]), float(k[1]), float(k[2]),
              float(k[3]), float(k[4]), float(k[5]))
-            for k in raw
+            for k in raw if int(k[6]) < now_ms
         ]
 
     async def fetch_history(self, session, symbol, interval,

@@ -1,5 +1,6 @@
 # ui.py
 import time
+import queue
 from datetime import datetime, timezone
 
 import numpy as np
@@ -32,7 +33,7 @@ from config import (
     SIMULATION_DEFAULT_CAPITAL,
     FEATURE_SCHEMA_VERSION,
     PROXY_MODES, PROXY_DEFAULT_MODE, NETWORK_REFRESH_MS,
-    DB_PATH, ML_HORIZONS, ML_DEFAULT_HORIZON,
+    DB_PATH, ML_HORIZONS, ML_DEFAULT_HORIZON, ML_MODELS_DIR, DATA_DIR,
     SIMULATION_STOP_LOSS_PCT,
     SIMULATION_TAKE_PROFIT_PCT,
     SIMULATION_SIZING_OPTIONS,
@@ -157,6 +158,7 @@ class CCSMonitorApp:
         self.root = root
         self.db = db
         self.engine = engine
+        self._events = queue.Queue()
         self.engine.subscribe(self._engine_event)
 
         self._tray = None
@@ -216,8 +218,17 @@ class CCSMonitorApp:
         self._auto_started_for = None
 
         self.root.title("CCSMonitor")
+        if engine.demo:
+            self.root.title("CCSMonitor — DEMO / Synthetic data")
+        elif engine.offline:
+            self.root.title("CCSMonitor — OFFLINE / Saved data")
         self.root.geometry("1400x900")
         self.root.configure(bg=BG)
+
+        if engine.offline:
+            text = ("DEMO — Synthetic data for testing only; no live market connection."
+                    if engine.demo else "OFFLINE — Local saved data; synchronization disabled.")
+            tk.Label(root, text=text, bg="#654400", fg="white", pady=6).pack(fill=tk.X)
 
         self._build_toolbar()
         self._build_figure(root)
@@ -234,6 +245,7 @@ class CCSMonitorApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(200, self.on_load)
+        self.root.after(50, self._drain_engine_events)
 
         self._setup_hotkeys()
         self._setup_tray()
@@ -244,10 +256,10 @@ class CCSMonitorApp:
 
         self.lbl_status = tk.Label(container, text="Ready", bg=BG,
                                    fg="#8a93a6")
-        self.lbl_status.pack(side=tk.RIGHT, padx=(8, 0))
+        self.lbl_status.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
 
         self._toolbar = FlowToolbar(container, bg=BG)
-        self._toolbar.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._toolbar.pack(side=tk.TOP, fill=tk.X, expand=True)
 
         tb = self._toolbar
 
@@ -308,9 +320,11 @@ class CCSMonitorApp:
         tb.add_separator()
 
         # --- Auto-sync ---
-        self.auto_var = tk.BooleanVar(value=AUTO_SYNC_DEFAULT_ENABLED)
+        self.auto_var = tk.BooleanVar(value=AUTO_SYNC_DEFAULT_ENABLED and not self.engine.offline)
         b = ttk.Checkbutton(tb, text="Auto-sync", variable=self.auto_var,
                             command=self._on_auto_toggle)
+        if self.engine.offline:
+            b.config(state="disabled")
         tb.add(b)
 
         lab = tk.Label(tb, text="every", bg=BG, fg=FG)
@@ -337,11 +351,13 @@ class CCSMonitorApp:
         tb.add_separator()
 
         # --- Auto ML ---
-        self.auto_ml_var = tk.BooleanVar(value=AUTO_ML_DEFAULT_ENABLED)
+        self.auto_ml_var = tk.BooleanVar(value=AUTO_ML_DEFAULT_ENABLED and not self.engine.offline)
         b = ttk.Checkbutton(tb, text="Auto ML", variable=self.auto_ml_var,
                             command=self._on_auto_ml_toggle)
+        if self.engine.offline:
+            b.config(state="disabled")
         tb.add(b)
-        self.engine.set_auto_ml_enabled(AUTO_ML_DEFAULT_ENABLED)
+        self.engine.set_auto_ml_enabled(self.auto_ml_var.get())
 
         tb.add_separator()
 
@@ -478,7 +494,17 @@ class CCSMonitorApp:
         self.ax_price.tick_params(labelbottom=False)
 
     def _engine_event(self, event, payload):
-        self.root.after(0, self._handle_engine_event, event, payload)
+        self._events.put((event, payload))
+
+    def _drain_engine_events(self):
+        try:
+            for _ in range(100):
+                event, payload = self._events.get_nowait()
+                self._handle_engine_event(event, payload)
+        except queue.Empty:
+            pass
+        finally:
+            self.root.after(50, self._drain_engine_events)
 
     def _handle_engine_event(self, event, payload):
         self._pipeline_event(event, payload)
@@ -489,8 +515,18 @@ class CCSMonitorApp:
                 text=f"Syncing {sym} {payload['timeframe']}...")
 
         elif event == "sync_error":
-            self.lbl_status.config(text="Sync error")
-            self.statusbar.config(text=f"Sync error: {payload['error']}")
+            self.lbl_status.config(text=("Market data unavailable — Binance HTTP 451"
+                                         if "HTTP 451" in payload["error"]
+                                         else "Operation failed"))
+            self.statusbar.config(text=payload['error'])
+
+        elif event == "operation_finished":
+            buttons = {"load": [self.btn_load],
+                       "train": [self.btn_train],
+                       "train_all": [self.btn_train_all],
+                       "genomes": [self.btn_genomes]}
+            for button in buttons.get(payload["action"], []):
+                button.config(state="normal")
 
         elif event == "candles_updated":
             self._on_candles_updated(
@@ -508,6 +544,20 @@ class CCSMonitorApp:
 
         elif event == "model_trained":
             self._on_model_trained(**payload)
+
+        elif event == "train_all_progress":
+            self.lbl_status.config(
+                text=f"Training {payload['horizon']} ({payload['current']}/{payload['total']})...")
+
+        elif event == "train_all_finished":
+            completed, failures = payload["completed"], payload["failures"]
+            self.lbl_status.config(text=f"Train All: {len(completed)}/{payload['total']} succeeded"
+                                   + (f", {len(failures)} failed" if failures else ""))
+            details = "Trained: " + (", ".join(completed) or "none")
+            if failures:
+                details += " | Failed: " + "; ".join(
+                    f"{failure['horizon']}: {failure['error']}" for failure in failures)
+            self.statusbar.config(text=details)
 
         elif event == "prediction_made":
             self._on_prediction_made(**payload)
@@ -545,11 +595,14 @@ class CCSMonitorApp:
             "sync_error": [("api", "error")],
             "auto_train_started": [("ml", "running")],
             "model_trained": [("ml", "done")],
+            "train_all_progress": [("ml", "running")],
             "prediction_made": [("prediction", "done"),
                                 ("live", "done")],
         }
         for stage, status in mapping.get(event, []):
             self._pipeline_state[stage] = status
+        if event == "train_all_finished":
+            self._pipeline_state["ml"] = "error" if payload["failures"] else "done"
         self._refresh_pipeline_labels()
 
     def _alert_event(self, event, payload):
@@ -611,7 +664,7 @@ class CCSMonitorApp:
 
     def _setup_tray(self):
         self._notifier = Notifier(self.root, self.db)
-        self._notifier.enabled = ALERTS_ENABLED_DEFAULT
+        self._notifier.enabled = ALERTS_ENABLED_DEFAULT and not self.engine.demo
 
         self._tray = TrayIcon(
             on_show=self._tray_show,
@@ -922,9 +975,9 @@ class CCSMonitorApp:
         ov = self.db.overview()
         oldest = self._fmt_ts(ov["oldest"]) if ov["oldest"] else "—"
         newest = self._fmt_ts(ov["newest"]) if ov["newest"] else "—"
-        db_size = storage_report(DB_PATH, models_dir="models",
-                                 logs_dir="logs",
-                                 exports_dir="exports")
+        db_size = storage_report(DB_PATH, models_dir=ML_MODELS_DIR,
+                                 logs_dir=str(DATA_DIR / "logs"),
+                                 exports_dir=EXPORT_DEFAULT_DIR)
 
         lines = [
             f"Database size:   {format_bytes(db_size['database'])}",
@@ -1122,6 +1175,7 @@ class CCSMonitorApp:
 
     def _on_prediction_made(self, **p):
         self._prediction = p
+        self.lbl_status.config(text="Prediction ready")
         direction = p["direction"]
         prob = p["probability"]
         exp_ret = p["expected_return"]

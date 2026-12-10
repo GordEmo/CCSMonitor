@@ -1,9 +1,62 @@
-# README.md
-
-```markdown
 # CCSMonitor
 
 **Local open-source cryptocurrency market analyzer with ML forecasts, Genome clustering, and full prediction history.**
+
+## 本地运行（当前版本）
+
+已在 Ubuntu 22.04 / Python 3.10 验证。需要桌面显示环境。
+
+```bash
+cd CCSMonitor
+./setup.sh          # 首次安装：依赖放在 .venv，不修改系统 Python
+./run.sh --check    # 检查依赖和桌面显示
+./run.sh --demo     # 离线演示：无需 Binance 网络连接
+```
+
+演示模式会生成 2200 根合成 K 线，并明确显示 DEMO 横幅。可以点击
+`Train ML` → `Predict`，或 `Train All` → `Predict All` 体验训练和预测。
+`Train All` 会显示当前训练期限及最终成功/失败数量。验证窗口会根据可用样本量
+调整，同时保留预测跨度对应的时间隔离区间；若历史仍不足，失败信息会提示补充历史。
+演示数据、模型及导出文件单独保存在 `demo-data/`，不会混入真实行情。
+演示数据是固定样本，不持续生成未来价格，预测会保持 PENDING，不能用于评价实际收益。
+更长预测期限需要更多样本；首次体验使用默认的 BTCUSDT / 5m。
+
+```bash
+./run.sh                       # 真实 Binance 行情，需要网络可达
+./run.sh --offline             # 仅查看已有本地真实数据，不联网
+./run.sh --data-dir /path/to/data  # 自定义数据库、模型及导出目录
+```
+
+真实模式默认加载最近 7 天、每 5 分钟一根的 BTCUSDT K 线，之后每 60 秒同步。
+仅保存已经收盘的 K 线。首次加载完成后点击 `Train ML`，之后可以启用自动预测和重训练。
+启动脚本可以从任意工作目录调用；默认真实数据保存在项目目录。
+`--demo --data-dir /path/to/data` 的合成数据会放在该目录的 `demo-data/` 子目录。
+
+网络错误会在状态栏显示，操作按钮可以再次使用。客户端支持环境中的
+`HTTP_PROXY` / `HTTPS_PROXY`，也可以在 `Proxy` 窗口配置 HTTP 代理。
+若接口无法连接，可先用 `--demo`；离线模式不会下载缺失的数据。
+目前 SOCKS 选项尚未接入专用连接器，建议使用代理软件提供的 HTTP 端口。
+
+Ubuntu 缺少 Tkinter 时，安装脚本会下载发行版的 Tkinter/BLT 包到
+`.local-runtime/`，无需 sudo；系统仍需提供 Tcl/Tk 动态库和桌面环境。
+如 Python 与发行版包版本不匹配，请安装对应的 Tkinter（例如
+`sudo apt install python3-tk`），或通过 `PYTHON_BIN=/usr/bin/python3 ./setup.sh`
+在首次创建虚拟环境时选择系统 Python。
+
+在 Windows/macOS 上，使用带 Tkinter 的 Python 3.10+，创建虚拟环境后执行
+`python -m pip install -r requirements.txt` 和 `python app.py --demo`；
+这两个平台尚未在本次修改中实机验证。
+
+验证命令：
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python tests/smoke_gui.py  # 需要桌面；打开测试窗口后自动关闭
+```
+
+当前限制：模拟交易的入场 K 线和重叠仓位处理仍较简化；扩大 History 选择
+不会自动向更早日期回补；旧数据库已经保存的未收盘中间值不会自动修复。
+训练验证已按预测跨度加入时间隔离区间，但这些改动不代表整个研究流程已经完成严谨性审计。
 
 ---
 
@@ -491,4 +544,3 @@ GNU GPL v3.
 ---
 
 **Keywords:** cryptocurrency, machine-learning, lightgbm, time-series, walk-forward, backtesting, python, tkinter, sqlite, binance, technical-analysis, shap, research, open-source, genome
-```

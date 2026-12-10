@@ -12,7 +12,7 @@ from sklearn.calibration import CalibratedClassifierCV
 from config import (
     ML_HORIZON_SECONDS, ML_FLAT_THRESHOLD, ML_MIN_TRAIN_SAMPLES,
     ML_N_SPLITS, ML_MODELS_DIR, FEATURE_SCHEMA_VERSION,
-    ML_CALIBRATION,
+    ML_CALIBRATION, ML_N_JOBS,
 )
 
 
@@ -62,7 +62,7 @@ def _make_classifier():
         n_estimators=300, learning_rate=0.05,
         num_leaves=31, min_child_samples=20,
         subsample=0.8, colsample_bytree=0.8,
-        verbose=-1, n_jobs=-1,
+        verbose=-1, n_jobs=ML_N_JOBS,
     )
 
 
@@ -72,12 +72,26 @@ def _make_regressor():
         n_estimators=300, learning_rate=0.05,
         num_leaves=31, min_child_samples=20,
         subsample=0.8, colsample_bytree=0.8,
-        verbose=-1, n_jobs=-1,
+        verbose=-1, n_jobs=ML_N_JOBS,
     )
 
 
-def _walk_forward_validate(X, y_dir, y_ret, n_splits):
-    tscv = TimeSeriesSplit(n_splits=n_splits)
+def _time_series_cv(n_samples, n_splits, horizon_idx):
+    """Fit validation windows around the label gap without shrinking the gap."""
+    min_train = max(50, n_samples // (n_splits + 1))
+    for splits in range(n_splits, 1, -1):
+        test_size = min(n_samples // (splits + 1),
+                        (n_samples - horizon_idx - min_train) // splits)
+        if test_size >= 50:
+            return TimeSeriesSplit(n_splits=splits, test_size=test_size,
+                                   gap=horizon_idx)
+    raise ValueError(
+        f"Not enough history for time-series validation: {n_samples} clean samples, "
+        f"{horizon_idx}-candle prediction gap. Load more history or choose a shorter horizon.")
+
+
+def _walk_forward_validate(X, y_dir, y_ret, n_splits, horizon_idx=1):
+    tscv = _time_series_cv(len(X), n_splits, horizon_idx)
     accs, maes = [], []
     for tr, va in tscv.split(X):
         if len(tr) < 50:
@@ -105,13 +119,13 @@ def _prepare_xy(candles_arr, X, flat_threshold, horizon_seconds, timeframe):
     return X, y_dir, y_ret, horizon_idx
 
 
-def _fit_calibrated(X, y_dir):
+def _fit_calibrated(X, y_dir, horizon_idx=1):
     base = _make_classifier()
     if not ML_CALIBRATION:
         base.fit(X, y_dir)
         return base
 
-    tscv = TimeSeriesSplit(n_splits=3)
+    tscv = _time_series_cv(len(X), 3, horizon_idx)
     try:
         cal = CalibratedClassifierCV(
             base, method=ML_CALIBRATION, cv=tscv)
@@ -152,11 +166,11 @@ def train_model(symbol, timeframe, candles_arr, X,
         raise ValueError(
             f"Not enough clean samples: {X.shape[0]} < {ML_MIN_TRAIN_SAMPLES}")
 
-    accs, maes = _walk_forward_validate(X, y_dir, y_ret, ML_N_SPLITS)
+    accs, maes = _walk_forward_validate(X, y_dir, y_ret, ML_N_SPLITS, horizon_idx)
     cls_accuracy = float(np.mean(accs)) if accs else None
     reg_mae = float(np.mean(maes)) if maes else None
 
-    cls = _fit_calibrated(X, y_dir)
+    cls = _fit_calibrated(X, y_dir, horizon_idx)
     reg = _make_regressor()
     reg.fit(X, y_ret)
 
@@ -218,11 +232,13 @@ def predict_latest(candles_arr, X, cls, reg):
     proba = _predict_proba(cls, x)[0]
     pred_ret = float(reg.predict(x)[0])
 
-    label = int(np.argmax(proba))
+    best = int(np.argmax(proba))
+    classes = getattr(cls, "classes_", np.arange(len(proba)))
+    label = int(classes[best])
     return {
         "idx": idx,
         "direction": DIR_NAMES[label],
-        "probability": float(proba[label]),
+        "probability": float(proba[best]),
         "proba": [float(p) for p in proba],
         "expected_return": pred_ret,
         "close": float(candles_arr[idx, 4]),

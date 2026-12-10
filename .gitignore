@@ -185,3 +185,5 @@ ccsmonitor.db-shm
 ccsmonitor.db-wal
 models/
 exports/
+.local-runtime/
+demo-data/
